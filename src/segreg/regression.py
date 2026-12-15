@@ -405,12 +405,16 @@ class Regression:
         chunk: int = 64,
         max_iter: int = 30,
         tol: float = 1e-4,
-    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
-        """(lower, upper) bounds on β, [ncovariates, ngenes], over the mixing range.
+    ) -> tuple[
+        npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
+    ]:
+        """(lower, upper, center), each [ncovariates, ngenes], over the mixing range.
 
         β is re-solved at each end of `mixing_range` and at `mixing_scale`, and the
         reported interval is the union of the three Laplace intervals, so a
         coefficient is significant only if it is significant across the range.
+        `center` is the refit β at `mixing_scale`: the MAP the fit was aiming at,
+        which the SGD β can fall short of (and even outside the interval of).
 
         Each refit holds the other fitted parameters fixed (gene_bias, r, the
         background profile, cell sizes) and finds β's MAP under the same prior by
@@ -460,8 +464,9 @@ class Regression:
         eye = torch.eye(ncov, dtype=torch.float64, device=dev)
         lower = np.full((ncov, ngenes), np.inf)
         upper = np.full((ncov, ngenes), -np.inf)
+        center = np.full((ncov, ngenes), np.nan)
 
-        for scale in settings:
+        for k, scale in enumerate(settings):
             A, bg_mix = mixing_tensors(scale)
 
             for start in range(0, ngenes, chunk):
@@ -543,7 +548,9 @@ class Regression:
                 Bn, sdn = B.cpu().numpy(), sdv.cpu().numpy()
                 lower[:, sl] = np.minimum(lower[:, sl], Bn - z * sdn)
                 upper[:, sl] = np.maximum(upper[:, sl], Bn + z * sdn)
-        return lower, upper
+                if k == 1:  # settings[1] is mixing_scale
+                    center[:, sl] = Bn
+        return lower, upper, center
 
     def _counts_chunk(self, sl: slice, dev) -> Tensor:
         """Observed counts for a slice of genes, as a dense [ncells, G] tensor.
@@ -603,7 +610,8 @@ class Regression:
 
         if credible_interval is not None:
             if self.mixing_range is not None:
-                lo, hi = self.range_interval(credible_interval)
+                lo, hi, center = self.range_interval(credible_interval)
+                df["Mean"] = center.flatten(order="F")
             else:
                 β_σ = self.posterior_sd()
                 z = stats.norm.ppf(1.0 - (1.0 - credible_interval) / 2.0)

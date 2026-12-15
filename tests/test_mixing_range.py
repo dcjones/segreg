@@ -99,6 +99,17 @@ def test_a_ZERO_width_mixing_range_is_the_ordinary_interval():
     assert np.allclose(w_ref, w_lin, rtol=0.05)
 
 
+def test_the_reported_mean_is_the_REFIT_map_even_when_sgd_stops_short():
+    """With a mixing_range, Mean is the refit β at mixing_scale, so an
+    under-trained fit still reports the MAP, inside its own interval."""
+    ad, _ = make_data()
+    _, conv = _fit(ad)
+    _, short = _fit(ad, nepochs=10, mixing_scale=1.0, mixing_range=(0.0, 2.0))
+    m = short["Mean"].to_numpy()
+    assert ((short["Lower"].to_numpy() <= m) & (m <= short["Upper"].to_numpy())).all()
+    assert np.allclose(m, conv["Mean"].to_numpy(), atol=0.05)
+
+
 def test_a_full_mixing_range_COVERS_both_ends():
     ad, _ = make_data()
     _, ref = _fit(ad, mixing_scale=0.5, mixing_range=(0.0, 1.0))
