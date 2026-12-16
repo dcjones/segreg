@@ -51,7 +51,12 @@ class Regression:
         include_cell_size: bool = False,
         mixing_scale: float = 1.0,
         mixing_range: tuple[float, float] | None = None,
+        observed: str | None = None,
     ):
+        """`observed` names a boolean obs column: cells where it is False are
+        left out of the likelihood but still send transcripts to their
+        neighbours through the mixing matrix (so their rates come from their
+        design rows like any other cell's)."""
         if isinstance(data, SpatialData):
             adata = data.tables["table"]
         elif isinstance(data, AnnData):
@@ -122,6 +127,13 @@ class Regression:
         )
         self.A, self.bg_mix_rate = self._mixing_at(self.mixing_scale)
 
+        if observed is None:
+            self.observed = np.ones(self.X.shape[0], dtype=bool)
+        else:
+            self.observed = np.asarray(adata.obs[observed], dtype=bool)
+            if not self.observed.any():
+                raise ValueError(f"no cells have {observed} set")
+
         counts = np.asarray(self.X.sum(axis=1)).squeeze()
         self.log_size = np.log(np.maximum(counts, 1)).astype(np.float32)
         self.include_cell_size = include_cell_size
@@ -152,6 +164,7 @@ class Regression:
             spatial=self.spatial,
             seed=seed,
             device=device,
+            observed=self.observed,
         )
 
         # Parameter initialization is otherwise unseeded, which on its own is
@@ -163,10 +176,12 @@ class Regression:
         self.size_prior_σ = size_prior_σ
 
         ncells, ngenes = self.X.shape
+        nobserved = int(self.observed.sum())
         model = RegressionModel(
             ncells,
             ngenes,
             self.design.shape[1],
+            nobserved=nobserved,
             include_mixing=self.include_mixing,
             β_prior=β_prior,
             β_prior_σ=β_prior_σ,
@@ -204,7 +219,7 @@ class Regression:
                 optimizer.step()
                 total += loss.detach()
 
-            losses.append(float(total) / ncells)
+            losses.append(float(total) / nobserved)
             if epoch == snap_at:
                 β_snap = model.β_μ.detach().clone()
 
@@ -225,8 +240,8 @@ class Regression:
         )
         self.fit_diagnostics = {
             "nepochs": nepochs,
-            "steps_per_epoch": int(np.ceil(ncells / batch_size)),
-            "total_steps": int(nepochs * np.ceil(ncells / batch_size)),
+            "steps_per_epoch": len(loader),
+            "total_steps": nepochs * len(loader),
             # Fraction of β's final magnitude that moved during the last 10% of
             # epochs. Not a hard threshold anywhere -- it is recorded so that
             # under-convergence is visible in a fit's own provenance instead of
@@ -279,6 +294,7 @@ class Regression:
 
         X = torch.as_tensor(np.asarray(self.design, dtype=np.float64), device=dev)
         log_size = torch.as_tensor(self.log_size.astype(np.float64), device=dev)
+        obs = torch.as_tensor(self.observed.astype(np.float64), device=dev)
 
         # The fitted offset: this conditions on δ̂ rather than marginalizing it.
         if m.include_cell_size:
@@ -351,6 +367,7 @@ class Regression:
                 J = λ.unsqueeze(2) * X.unsqueeze(1)
                 μ = λ
             w = r[sl].unsqueeze(0) / (μ * (r[sl].unsqueeze(0) + μ) + 1e-12)
+            w = w * obs.unsqueeze(1)
 
             K = torch.einsum("ngc,ngd->gcd", J, J * w.unsqueeze(2))
             # [G, ncov, ncov] diagonal, since the precision now varies by
@@ -444,6 +461,7 @@ class Regression:
         log_size = torch.as_tensor(self.log_size.astype(np.float32), device=dev)
         if m.include_cell_size:
             log_size = log_size + m.δ_size.detach().to(dev, fd)
+        obs = torch.as_tensor(self.observed.astype(np.float32), device=dev).unsqueeze(1)
 
         def mixing_tensors(scale):
             Aop, bg = self._mixing_at(scale)
@@ -485,7 +503,8 @@ class Regression:
                 def objective(B):
                     _, μ = mean(B)
                     nll = -(
-                        y * torch.log(μ + 1e-8) - (y + rg) * torch.log(rg + μ + 1e-8)
+                        obs
+                        * (y * torch.log(μ + 1e-8) - (y + rg) * torch.log(rg + μ + 1e-8))
                     ).sum(0, dtype=torch.float64)
                     if cauchy:
                         return nll + torch.log1p((B / γ) ** 2).sum(0)
@@ -507,7 +526,7 @@ class Regression:
                         pgrad, pprec = 2.0 * Bd / (γ**2 + Bd**2), 2.0 / (γ**2 + Bd**2)
                     else:
                         pgrad, pprec = Bd / γ**2, torch.full_like(Bd, 1.0 / γ**2)
-                    w = rg / (μ * (rg + μ) + 1e-12)
+                    w = obs * rg / (μ * (rg + μ) + 1e-12)
                     grad = (
                         torch.einsum("ngc,ng->gc", J, w * (y - μ)).double() - pgrad.T
                     )
@@ -639,6 +658,7 @@ class RegressionModel(nn.Module):
         ncells: int,
         ngenes: int,
         ncovariates: int,
+        nobserved: int | None = None,
         include_mixing: bool = True,
         β_prior: str = "cauchy",
         β_prior_σ: float = 1.0,
@@ -655,8 +675,9 @@ class RegressionModel(nn.Module):
         if include_cell_size:
             self.δ_size = nn.Parameter(torch.zeros(ncells))
 
-        # Needed to weight the KL against a minibatch's share of the likelihood.
-        self.ncells = ncells
+        # Needed to weight the KL against a minibatch's share of the likelihood:
+        # the cells in the likelihood, which batches cover once per epoch.
+        self.ncells = ncells if nobserved is None else nobserved
 
         if β_prior not in ("normal", "cauchy"):
             raise ValueError(f"β_prior must be 'normal' or 'cauchy', got {β_prior!r}")

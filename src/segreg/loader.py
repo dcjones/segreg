@@ -125,6 +125,7 @@ class RegressionBatchLoader:
         seed: int | None = None,
         device: torch.device | str | None = None,
         pin_memory: bool = True,
+        observed: npt.NDArray[np.bool_] | None = None,
     ):
         self.X = X
         self.A = A
@@ -144,7 +145,11 @@ class RegressionBatchLoader:
         # batch, which is the difference between gathering ~10.7 and ~1.4 nodes
         # per modeled cell.
         order = _morton_order(spatial) if spatial is not None else np.arange(ncells, dtype=np.int64)
-        self.tiles = [order[fr : fr + batch_size] for fr in range(0, ncells, batch_size)]
+        # Unobserved cells are never receivers (not in the likelihood); they
+        # are still gathered as senders by the tiles whose receivers they mix into.
+        if observed is not None:
+            order = order[np.asarray(observed, dtype=bool)[order]]
+        self.tiles = [order[fr : fr + batch_size] for fr in range(0, len(order), batch_size)]
 
         # Scatter buffer for global -> local index mapping, reused across tiles
         # and always left as all -1.
