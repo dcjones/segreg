@@ -18,6 +18,39 @@ from torch import Tensor, nn
 from .loader import RegressionBatch, RegressionBatchLoader
 
 
+
+def mixing_matrix(adata: AnnData) -> tuple[csr_matrix, npt.NDArray[np.float64]]:
+    """(A, bg) from proseg's sampled transitions: A[i, j] is the share of the
+    transcripts proseg assigns to cell i whose sampled home was cell j, and
+    bg[i] the share whose sampled home was background, so each row of A plus
+    bg sums to 1 (0 for cells with no recorded transitions)."""
+    state_transitions = adata.obsp["state_transitions"]
+    assert isinstance(state_transitions, csr_matrix)
+
+    assert "to_bg_trans_count" in adata.obs
+    to_bg_trans_count = np.asarray(adata.obs["to_bg_trans_count"])
+
+    total_transitions = (
+        np.asarray(state_transitions.sum(axis=1)).squeeze() + to_bg_trans_count
+    )
+
+    # Avoid division by zero, typically in cases with entirely empty cells
+    empty = total_transitions == 0
+    if empty.any():
+        warnings.warn(
+            f"{int(empty.sum())} of {len(empty)} cells have no recorded state "
+            "transitions (usually cells with no transcripts). They will not "
+            "contribute to the fit.",
+            stacklevel=3,
+        )
+    normalizer = np.where(empty, 1.0, total_transitions)
+
+    A = state_transitions / normalizer[:, None]
+    assert isinstance(A, coo_matrix)
+    A = A.tocsr()
+    assert isinstance(A, csr_matrix)
+    return A, (to_bg_trans_count / normalizer).astype(np.float64)
+
 class Regression:
     # count matrix point estimate
     X: csr_matrix
@@ -77,35 +110,9 @@ class Regression:
         design_df = dmatrix(formula, adata.obs, return_type="dataframe")
         self.design = cast(DesignMatrix, design_df)
 
-        # Construct the neighbor mixing matrix
-        state_transitions = adata.obsp["state_transitions"]
-        assert isinstance(state_transitions, csr_matrix)
-
-        assert "to_bg_trans_count" in adata.obs
-        to_bg_trans_count = np.asarray(adata.obs["to_bg_trans_count"])
-
-        total_transitions = (
-            np.asarray(state_transitions.sum(axis=1)).squeeze() + to_bg_trans_count
-        )
-
-        # Avoid division by zero, typically in cases with entirely empty cells
-        empty = total_transitions == 0
-        if empty.any():
-            warnings.warn(
-                f"{int(empty.sum())} of {len(empty)} cells have no recorded state "
-                "transitions (usually cells with no transcripts). They will not "
-                "contribute to the fit.",
-                stacklevel=2,
-            )
-        normalizer = np.where(empty, 1.0, total_transitions)
-
-        A = state_transitions / normalizer[:, None]
-        assert isinstance(A, coo_matrix)
-        A = A.tocsr()
-        assert isinstance(A, csr_matrix)
-
+        A, bg = mixing_matrix(adata)
         self._A_full = A.astype(np.float32)
-        self._bg_full = (to_bg_trans_count / normalizer).astype(np.float32)
+        self._bg_full = bg.astype(np.float32)
         # s > 1 extrapolates: more of each cell's transcripts are taken to have
         # moved than the segmenter estimated (for platforms where its diffusion
         # model is too narrow). See _mixing_at for how rows are kept valid.
