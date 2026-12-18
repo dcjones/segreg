@@ -7,7 +7,7 @@ import pandas as pd
 from anndata import AnnData
 from scipy.sparse import csr_matrix, diags
 
-from segreg.risk import cell_risk, label_summary
+from segreg.risk import cell_risk, cluster_reliability, label_summary
 
 NGENES = 60
 NGROUPS = 3
@@ -148,3 +148,56 @@ def test_label_summary_flags_a_mixed_cluster():
     assert abs(summary.loc["0b", "flipped_share"] - 30 / 80) < 0.05
     assert summary.loc["0b", "main_rival"] == 2
     assert summary["flipped_share"].iloc[1:].max() < 0.02
+
+
+def _shallow_clusters(rng, depth):
+    """Deep reference cells of every group, plus two clusters of 150 shallow
+    cells labelled 0: "pure" of group 0, "wrong" of group 1."""
+    P = _profiles(rng)
+    X, labels = _cells(rng, P)
+    pure = np.vstack([rng.multinomial(depth, P[0]) for _ in range(150)])
+    wrong = np.vstack([rng.multinomial(depth, P[1]) for _ in range(150)])
+    X = np.vstack([X, pure, wrong]).astype(float)
+    clusters = np.concatenate([labels.astype(str), np.repeat(["pure", "wrong"], 150)])
+    labels = np.concatenate([labels, np.zeros(300, dtype=int)])
+    return X, labels, clusters
+
+
+def test_cluster_reliability_pools_shallow_cells():
+    """Three transcripts a cell are too few for a per-cell test to flag a
+    mislabelled cell, but enough, pooled over a cluster, to tell a pure
+    cluster from a mislabelled one, and each cell inherits its cluster's
+    verdict."""
+    rng = np.random.default_rng(7)
+    X, labels, clusters = _shallow_clusters(rng, depth=3)
+    ad = _table(X)
+    cells, summary = cluster_reliability(ad, labels, clusters, n_genes=10, n_boot=20)
+
+    assert summary.loc["pure", "reliability"] > 0.9
+    assert summary.loc["wrong", "reliability"] < 0.1
+    assert summary.loc["wrong", "other"] == "1"
+    shallow = cells["cluster"].to_numpy()
+    assert (cells["posterior"][shallow == "pure"] > 0.5).mean() > 0.9
+    assert (cells["posterior"][shallow == "wrong"] < 0.5).mean() > 0.9
+    flip = cell_risk(ad, labels, n_genes=10)["flip_llr"].to_numpy()
+    assert (flip[shallow == "wrong"] < DECISIVE).mean() > 0.9
+
+
+def test_cluster_reliability_estimates_the_share():
+    """A cluster of 60% group-0 and 40% group-2 cells, labelled 0."""
+    rng = np.random.default_rng(8)
+    P = _profiles(rng)
+    X, labels = _cells(rng, P)
+    clusters = labels.astype(str)
+    impure = np.concatenate([np.flatnonzero(labels == 0)[:60], np.flatnonzero(labels == 2)[:40]])
+    clusters[impure] = "0b"
+    labels = labels.copy()
+    labels[impure] = 0
+    _, summary = cluster_reliability(_table(X), labels, clusters, n_genes=10, n_boot=50)
+
+    row = summary.loc["0b"]
+    assert abs(row["reliability"] - 0.6) < 0.07
+    assert row["lo"] < 0.6 < row["hi"]
+    assert row["other"] == "2"
+    assert summary.index[0] == "0b"
+    assert summary["reliability"].drop("0b").min() > 0.95

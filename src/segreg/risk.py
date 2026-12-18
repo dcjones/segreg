@@ -32,6 +32,9 @@ whole panel any rival profile fits some of a heterogeneous group's cells better
 than the group's pooled mean does; on the genes that tell groups apart it
 rarely does. Both report a log likelihood ratio, so one evidence threshold
 (e.g. 10.83, χ²₁ at 0.001) serves for both.
+
+`cluster_reliability` pools a cluster's cells to estimate how far they are the
+type they are labelled, which a per-cell test cannot do for shallow cells.
 """
 
 import numpy as np
@@ -297,3 +300,209 @@ def label_summary(
     out["main_rival"] = df[flipped].groupby("key")["rival"].agg(lambda r: r.value_counts().index[0])
     out.index.name = "label" if by is None else "by"
     return out.sort_values("flipped_share", ascending=False)
+
+
+# Cluster reliability
+#
+# A per-cell test against a label lacks power where cells are shallow, and
+# passes a cell with no evidence either way. Pooling a cluster's cells instead
+# estimates its composition: the share π_c[k] of its cells whose own share of
+# transcripts is type k's, by EM over the per-cell likelihoods. Deep cells pin
+# π_c down, many shallow ones still add up, and each cell's posterior over its
+# own type then takes π_c as its prior: a shallow cell in a pure cluster is
+# trusted, one in a mislabelled cluster is not.
+
+
+def type_loglik(
+    counts: csr_matrix,
+    label_idx: np.ndarray,
+    W: np.ndarray,
+    self_share: np.ndarray,
+    P: np.ndarray,
+    genes: np.ndarray,
+    bg: np.ndarray | None = None,
+    P_bg: np.ndarray | None = None,
+    slack: float = 0.25,
+    iters: int = 20,
+    chunk: int = 4000,
+) -> np.ndarray:
+    """[cells, K] log likelihood of each cell's counts on `genes` (conditional
+    multinomial) with its own share A[i, i] given type k's profile and its
+    neighbours at their labels, as in `flip_scores`.
+
+    With slack > 0, every hypothesis may also carry up to that share of one
+    other type's profile beyond the forward prediction (maximised over the
+    partner and share). Cells' foreign content varies more than a multinomial
+    allows, and without it a few stray transcripts make the type they are
+    specific to the best explanation of a whole cell."""
+    counts = csr_matrix(counts, dtype=np.float64)
+    Pg = P[:, genes]
+    R = Pg.sum(axis=1)
+    n, K = W.shape
+    ll = np.zeros((n, K))
+    for s in range(0, n, chunk):
+        e = min(s + chunk, n)
+        x = counts[s:e][:, genes].toarray()
+        q = _expected(W, Pg, bg, P_bg, genes, s, e)
+        a = label_idx[s:e]
+        for k in range(K):
+            qk = np.clip(q + self_share[s:e, None] * (Pg[k] - Pg[a]), 1e-300, None)
+            Q = qk.sum(axis=1)
+            qt = qk / Q[:, None]
+            best = (x * np.log(qt)).sum(axis=1)
+            if slack > 0:
+                for j in range(K):
+                    if j == k:
+                        continue
+                    pt = np.broadcast_to(Pg[j] / R[j], qt.shape)
+                    # A share w of the whole profile is v on the selected genes.
+                    vmax = slack * R[j] / ((1 - slack) * Q + slack * R[j])
+                    v = np.minimum(_mixture_share(x, qt, pt, iters), vmax)
+                    fit = (1 - v[:, None]) * qt + v[:, None] * pt
+                    best = np.maximum(best, (x * np.log(np.clip(fit, 1e-300, None))).sum(axis=1))
+            ll[s:e, k] = best
+    return ll
+
+
+def _composition(ll: np.ndarray, iters: int = 500, tol: float = 1e-8) -> np.ndarray:
+    """EM estimate of mixing proportions π over the columns of a [cells, K] log
+    likelihood matrix."""
+    L = np.exp(ll - ll.max(axis=1, keepdims=True))
+    pi = np.full(ll.shape[1], 1.0 / ll.shape[1])
+    for _ in range(iters):
+        r = L * pi
+        r /= r.sum(axis=1, keepdims=True)
+        new = r.mean(axis=0)
+        if np.abs(new - pi).max() < tol:
+            return new
+        pi = new
+    return pi
+
+
+def _posterior(ll: np.ndarray, pi: np.ndarray) -> np.ndarray:
+    r = np.exp(ll - ll.max(axis=1, keepdims=True)) * pi
+    return r / r.sum(axis=1, keepdims=True)
+
+
+def cluster_reliability(
+    adata: AnnData,
+    labels: npt.ArrayLike,
+    clusters: npt.ArrayLike | None = None,
+    n_genes: int = 50,
+    min_fc: float = 4.0,
+    slack: float = 0.25,
+    min_support: float = 3.0,
+    n_boot: int = 100,
+    level: float = 0.9,
+    seed: int = 0,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """How far each cluster's cells are the type they are labelled, pooling
+    their evidence, under proseg's mixing.
+
+    `labels` are the types a design conditions on (coarse: a label scored
+    against its own pooled profile explains its own impurity); `clusters` are
+    the groups to pool over, e.g. the fine clusters the labels were assigned
+    from (default: the labels). Profiles are pooled from cells whose counts
+    favour their own label by at least `min_support` nats, so that impure
+    clusters do not blur them. See `type_loglik` for `slack`.
+
+    Returns (cells, clusters):
+
+      cells     one row per cell, in the table's order: label, cluster,
+                posterior (probability that the cell's own content is its
+                label's type, with its cluster's composition as the prior),
+                best (the most probable type) and best_posterior.
+      clusters  per cluster: n_cells, label (the most common), reliability
+                (mean posterior of the cells' labels; with one label per
+                cluster, the share π of the cluster that is that type),
+                lo / hi (bootstrap interval over cells at `level`), other and
+                other_share (the largest other type in π).
+
+    Thresholding `posterior` gives a mask for `Regression(observed=...)` that
+    accounts for depth: a shallow cell is kept or dropped by its cluster's
+    evidence.
+
+    A caveat from thinning tests: below ~50 transcripts per cell, a type that
+    is a minority of its cluster is under-estimated (a 40% share reads as
+    20-30%, a 10% share as ~0), so the error runs toward calling a cluster less
+    reliable than it is; pure and majority-label clusters are unbiased.
+    """
+    labels = np.asarray(labels).astype(str)
+    if len(labels) != adata.n_obs:
+        raise ValueError(f"{len(labels)} labels for {adata.n_obs} cells")
+    clusters = labels if clusters is None else np.asarray(clusters).astype(str)
+    if len(clusters) != adata.n_obs:
+        raise ValueError(f"{len(clusters)} clusters for {adata.n_obs} cells")
+
+    X = csr_matrix(adata.X, dtype=np.float64)
+    names, P = group_profiles(X, labels)
+    if len(names) < 2:
+        raise ValueError("need at least two groups")
+    label_idx = np.searchsorted(names, labels)
+    A, bg = mixing_matrix(adata)
+    P_bg = background_profile(adata)
+    if P_bg is None:
+        bg = None
+    W, self_share = source_weights(A, label_idx, len(names))
+
+    # Profiles from the cells that support their label.
+    genes = specific_genes(P, n_genes, min_fc)
+    ll = type_loglik(X, label_idx, W, self_share, P, genes, bg, P_bg, slack=0.0)
+    rows = np.arange(len(labels))
+    own = ll[rows, label_idx]
+    ll[rows, label_idx] = -np.inf
+    support = own - ll.max(axis=1) >= min_support
+    for k in range(len(names)):
+        if not (support & (label_idx == k)).any():
+            support |= label_idx == k  # no supported cells: fall back to all
+    _, P = group_profiles(X[support], labels[support])
+    genes = specific_genes(P, n_genes, min_fc)
+    if len(genes) == 0:
+        raise ValueError(f"no gene is {min_fc}-fold specific to any group")
+    ll = type_loglik(X, label_idx, W, self_share, P, genes, bg, P_bg, slack=slack)
+
+    rng = np.random.default_rng(seed)
+    posterior = np.zeros(len(labels))
+    best = np.zeros(len(labels), dtype=np.int64)
+    best_post = np.zeros(len(labels))
+    out = []
+    a = (1 - level) / 2
+    for c in np.unique(clusters):
+        m = np.flatnonzero(clusters == c)
+        llc, lab = ll[m], label_idx[m]
+        pi = _composition(llc)
+        r = _posterior(llc, pi)
+        posterior[m] = r[np.arange(len(m)), lab]
+        best[m] = r.argmax(axis=1)
+        best_post[m] = r.max(axis=1)
+        boots = []
+        for _ in range(n_boot):
+            b = rng.integers(0, len(m), len(m))
+            rb = _posterior(llc[b], _composition(llc[b]))
+            boots.append(rb[np.arange(len(b)), lab[b]].mean())
+        main = np.bincount(lab, minlength=len(names)).argmax()
+        others = np.argsort(-pi)
+        other = others[0] if others[0] != main else others[1]
+        out.append({
+            "cluster": c,
+            "n_cells": len(m),
+            "label": names[main],
+            "reliability": posterior[m].mean(),
+            "lo": np.quantile(boots, a) if n_boot else np.nan,
+            "hi": np.quantile(boots, 1 - a) if n_boot else np.nan,
+            "other": names[other],
+            "other_share": pi[other],
+        })
+
+    cells = pd.DataFrame(
+        {
+            "label": labels,
+            "cluster": clusters,
+            "posterior": posterior,
+            "best": names[best],
+            "best_posterior": best_post,
+        },
+        index=adata.obs_names,
+    )
+    summary = pd.DataFrame(out).set_index("cluster").sort_values("reliability")
+    return cells, summary
